@@ -11,6 +11,11 @@
  * dozen lines and Node already ships zlib, which is all a PNG needs. A photo
  * source goes through sharp, which is a devDependency, so a clone that only
  * wants to build the app never pays for it.
+ *
+ * A source is read as one of two things. A photograph fills the tile and is
+ * cropped around its subject. A logo -- an SVG, or a raster with genuinely
+ * transparent pixels -- is kept whole and padded onto a solid field instead,
+ * because cropping into a mark cuts its edges off.
  */
 
 import { deflateSync } from "node:zlib";
@@ -25,6 +30,41 @@ const FOREGROUND = [255, 255, 255];
 
 /** Fallback behind the maskable icon when the source has no obvious colour. */
 const MASKABLE_BACKDROP = { r: 11, g: 13, b: 18, alpha: 1 }; // #0b0d12
+
+/**
+ * A logo arrives as a shape on transparency, and three of the five targets
+ * cannot keep that transparency: iOS refuses it outright, and a maskable tile
+ * is cropped to whatever shape the launcher fancies. So a mark is painted onto
+ * a solid field. The default matches the manifest's background_color, which
+ * keeps the icon and the splash screen in agreement; ICON_BACKGROUND overrides
+ * it for artwork that wants its own colour behind it.
+ */
+const MARK_BACKGROUND = parseHex(process.env.ICON_BACKGROUND) ?? {
+  r: 11,
+  g: 13,
+  b: 18,
+  alpha: 1,
+};
+
+function parseHex(value) {
+  if (!value) return null;
+
+  const match = /^#?([0-9a-f]{6})$/i.exec(value.trim());
+  if (!match) {
+    console.warn(
+      `warning: ICON_BACKGROUND="${value}" is not a #rrggbb colour, ignoring it`,
+    );
+    return null;
+  }
+
+  const packed = parseInt(match[1], 16);
+  return {
+    r: (packed >> 16) & 0xff,
+    g: (packed >> 8) & 0xff,
+    b: packed & 0xff,
+    alpha: 1,
+  };
+}
 
 /* -------------------------------------------------------------------------- */
 /* PNG encoding (used by the built in mark)                                   */
@@ -170,6 +210,8 @@ function drawMark(size, { cornerRadius, inset }) {
 /* -------------------------------------------------------------------------- */
 
 const SOURCE_CANDIDATES = [
+  // A vector first: it is the only source that stays sharp at every target.
+  "assets/icon-source.svg",
   "assets/icon-source.png",
   "assets/icon-source.jpg",
   "assets/icon-source.jpeg",
@@ -274,6 +316,78 @@ async function photoIcon(sharp, source, size, { maskable = false } = {}) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Logo source                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * sharp rasterises an SVG at its intrinsic size, so a mark authored on a 24px
+ * canvas would come out as a blurry 512px tile. Raising the density renders it
+ * at the size actually wanted, which is the whole point of shipping a vector.
+ */
+function openSource(sharp, source, metadata, target) {
+  if (metadata.format !== "svg") return sharp(source);
+
+  const intrinsic = Math.max(metadata.width ?? 0, metadata.height ?? 0) || 72;
+  const density = Math.min(2400, Math.ceil((72 * target) / intrinsic));
+  return sharp(source, { density });
+}
+
+/**
+ * Keeps the whole mark and pads it, rather than cropping into it the way a
+ * photograph is cropped. The logo is centred on a solid field so that the
+ * targets which cannot carry transparency still get a tile that reads.
+ */
+async function markIcon(sharp, source, size, { maskable = false, metadata }) {
+  // A launcher may crop a maskable icon to a circle covering 80% of the
+  // canvas, so the mark sits in a tighter box there than on a plain icon.
+  const inner = Math.round(size * (maskable ? 0.58 : 0.72));
+
+  const shape = await openSource(sharp, source, metadata, inner)
+    .resize(inner, inner, {
+      fit: "contain",
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    })
+    .png()
+    .toBuffer();
+
+  return sharp({
+    create: {
+      width: size,
+      height: size,
+      channels: 4,
+      background: MARK_BACKGROUND,
+    },
+  })
+    .composite([
+      {
+        input: shape,
+        top: Math.round((size - inner) / 2),
+        left: Math.round((size - inner) / 2),
+      },
+    ])
+    .png()
+    .toBuffer();
+}
+
+/** Tells a logo from a photograph, since the two want opposite treatment. */
+async function looksLikeMark(sharp, source, metadata) {
+  // A vector is artwork by construction, never a photograph.
+  if (metadata.format === "svg") return true;
+
+  // A raster with transparent pixels is a cut-out mark. One that merely has an
+  // alpha channel, fully opaque, is just a photo that happened to be saved as
+  // a PNG, and should still be cropped around its subject.
+  if (!metadata.hasAlpha) return false;
+
+  try {
+    const stats = await sharp(source).stats();
+    return stats.isOpaque === false;
+  } catch {
+    return true;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 
 const TARGETS = [
   { file: "public/icons/icon-192.png", size: 192, cornerRadius: 0.22, inset: 0.2 },
@@ -292,9 +406,20 @@ const TARGETS = [
 
 const source = await findSource();
 const sharp = source ? (await import("sharp")).default : null;
+const metadata = source ? await sharp(source).metadata() : null;
+const isMark = source ? await looksLikeMark(sharp, source, metadata) : false;
+
+async function render(target) {
+  if (!source) return drawMark(target.size, target);
+
+  const options = { maskable: target.maskable };
+  return isMark
+    ? markIcon(sharp, source, target.size, { ...options, metadata })
+    : photoIcon(sharp, source, target.size, options);
+}
 
 if (source) {
-  console.log(`source: ${source}`);
+  console.log(`source: ${source} (read as a ${isMark ? "logo" : "photo"})`);
 } else {
   console.log("source: built-in mark (no assets/icon-source.* and no ICON_SOURCE_URL)");
 }
@@ -303,10 +428,6 @@ for (const target of TARGETS) {
   const path = join(ROOT, target.file);
   mkdirSync(dirname(path), { recursive: true });
 
-  const png = source
-    ? await photoIcon(sharp, source, target.size, { maskable: target.maskable })
-    : drawMark(target.size, target);
-
-  writeFileSync(path, png);
+  writeFileSync(path, await render(target));
   console.log(`  ${target.file} (${target.size}px)`);
 }
