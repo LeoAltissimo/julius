@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
+import { registerBankTools } from "@/lib/mcp/bank-tools";
 import { createApiClient, describeApiError } from "@/lib/supabase/api";
 
 /**
@@ -134,6 +135,8 @@ const entrySchema = z.object({
 });
 
 export function registerJuliusTools(server: McpServer) {
+    registerBankTools(server);
+
     server.registerTool(
       "list_finances",
       {
