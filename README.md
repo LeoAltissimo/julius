@@ -174,6 +174,37 @@ repeat is reported as a duplicate and ignored rather than booked again.
 is sending reais where cents were expected and booking a hundred times the
 real value.
 
+## Reading the bank (Open Finance)
+
+Instead of booking from screenshots, the MCP server can read the bank itself
+through [Pluggy](https://pluggy.ai), an Open Finance aggregator. Two read-only
+tools appear:
+
+- `bank_accounts` — balances, the open credit card bill, limits and due dates,
+  plus when the data was last refreshed and whether the authorisation is close
+  to expiring.
+- `fetch_bank_transactions` — what the bank reports for a date range, each line
+  marked `booked`, `probably_booked` (same amount within two days, likely booked
+  earlier from a screenshot) or `missing`. The agent books the missing ones with
+  `record_transactions`, using the line's `external_ref`, so running it twice
+  never duplicates anything. Categorisation stays with the agent.
+
+Setup, free for personal use (up to five connections):
+
+1. Create an account at <https://meu.pluggy.ai> and connect each bank there,
+   authorising in the bank's app.
+2. Sign in to the [Pluggy dashboard](https://dashboard.pluggy.ai) with the same
+   account. Under Customization → Connectors, make sure **MeuPluggy** is enabled.
+3. Applications → your app: copy the **Client ID** and generate the **Client
+   Secret** (shown once).
+4. In the app, open **Demo** → Connect Account → choose **MeuPluggy**. Copy the
+   **Item ID** from Connected Items.
+5. Set `PLUGGY_CLIENT_ID`, `PLUGGY_CLIENT_SECRET`, `PLUGGY_ITEM_IDS` and
+   `PLUGGY_OWNER_USER_ID` in the server environment and redeploy.
+
+Meu Pluggy refreshes once a day, and the authorisation lasts a year; renew it
+from the dashboard before it ends (`bank_accounts` warns 30 days ahead).
+
 ## Tests
 
 The guarantees this app makes live in the database, so that is where the tests
